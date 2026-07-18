@@ -1,0 +1,21 @@
+{
+	"name": "NavcastDemoModules",
+	"tree": {
+		"$className": "Folder",
+		"Navcast": {
+			"$path": "Navcast"
+		},
+		"NavcastDemo": {
+			"$path": "RobloxNavcastDemo"
+		},
+		"NavcastData": {
+			"$path": "NavcastData"
+		},
+		"Extras": {
+			"$path": "Extras"
+		},
+		"DebugUtils": {
+			"$path": "DebugUtils"
+		}
+	}
+}

@@ -1,0 +1,15 @@
+{
+	"name": "NavcastModules",
+	"tree": {
+		"$className": "Folder",
+		"Navcast": {
+			"$path": "Navcast"
+		},
+		"NavcastData": {
+			"$path": "NavcastData"
+		},
+		"DebugUtils": {
+			"$path": "DebugUtils"
+		}
+	}
+}
