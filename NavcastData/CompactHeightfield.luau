@@ -17,7 +17,7 @@ const HEADER_SIZE = Size.tuple(
 	Size.f32, -- cellSize
 	Size.f32, -- cellHeight
 	Size.f32 * 6, -- bounds
-	Size.u16 -- [unused:15][hasDistances:1}
+	Size.u8 -- hasDistances
 )
 
 const CELL_STRIDE = Size.u32 -- [index:24][count:8]
@@ -33,22 +33,13 @@ function CompactHeightfield.exportCompactHeightfield(compactHeightfield: Navcast
 	const width = compactHeightfield.width
 	const height = compactHeightfield.height
 	const spanCount = compactHeightfield.spanCount
+	const cellCount = width * height
 	const cells = compactHeightfield.cells
 	const spans = compactHeightfield.spans
 	const areas = compactHeightfield.areas
 	const distances = compactHeightfield.distances
 	const hasDistances = #distances > 0
 	const distanceCount = if hasDistances then spanCount else 0
-	
-	local cellCount = 0
-	for y = 0, compactHeightfield.height - 1 do
-		for x = 0, compactHeightfield.width - 1 do
-			const cell = compactHeightfield.cells[x + y * compactHeightfield.width + 1]
-			if cell.count > 0 then
-				cellCount += 1
-			end
-		end
-	end
 
 	const buf = buffer.create(
 		HEADER_SIZE
@@ -79,17 +70,15 @@ function CompactHeightfield.exportCompactHeightfield(compactHeightfield: Navcast
 	buffer.writef32(buf, 42, boundsMax.y)
 	buffer.writef32(buf, 46, boundsMax.z)
 
-	buffer.writeu16(buf, 50, if hasDistances then 1 else 0)
+	buffer.writeu8(buf, 50, if hasDistances then 1 else 0)
 
 	local offset = HEADER_SIZE
 	
-	for y = 0, compactHeightfield.height - 1 do
-		for x = 0, compactHeightfield.width - 1 do
-			const cell = compactHeightfield.cells[x + y * compactHeightfield.width + 1]
-			if cell.count > 0 then
-				buffer.writeu32(buf, offset, bit32.bor(bit32.lshift(cell.index - 1, 8), bit32.band(cell.count, 0xff)))
-				offset += CELL_STRIDE
-			end
+	for y = 0, height - 1 do
+		for x = 0, width - 1 do
+			const cell = cells[x + y * width + 1]
+			buffer.writeu32(buf, offset, bit32.bor(bit32.lshift(cell.index - 1, 8), bit32.band(cell.count, 0xff)))
+			offset += CELL_STRIDE
 		end
 	end
 
@@ -136,7 +125,7 @@ function CompactHeightfield.importCompactHeightfield(buf: buffer, offset: number
 		buffer.readf32(buf, base + 42),
 		buffer.readf32(buf, base + 46)
 	)
-	const hasDistances = buffer.readu16(buf, base + 50) == 1
+	const hasDistances = buffer.readu8(buf, base + 50) == 1
 
 	const cells: Types.BufferArray = {
 		data = buf,
@@ -198,7 +187,7 @@ function CompactHeightfield.readSpan(spans: Types.BufferArray, index: number): (
 	return
 		buffer.readu16(data, offset),
 		bit32.band(connectionsAndHeight, 0xff),
-		buffer.readu32(data, offset + 2),
+		buffer.readu16(data, offset + 2),
 		bit32.rshift(connectionsAndHeight, 8)
 end
 
