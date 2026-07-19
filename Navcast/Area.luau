@@ -32,54 +32,38 @@ function Area.erodeWalkableArea(
 	erosionRadius: number
 )
 	context.startTimer('erodeWalkableArea')
-	const xSize = heightfield.width
-	const zSize = heightfield.height
-	const zStride = xSize
+	const width = heightfield.width
+	const height = heightfield.height
 	const cells = heightfield.cells
 	const areas = heightfield.areas
 	const spans = heightfield.spans
 
-	local distanceToBoundary = {}
-	for index = 1, heightfield.spanCount do
-		distanceToBoundary[index] = 0xff
-	end
+	const distanceToBoundary = table.create(heightfield.spanCount, 0xff)
 
-	for z = 1, zSize do
-		for x = 1, xSize do
-			local cell = cells[x + (z - 1) * zStride]
-			if not cell then
-				continue
-			end
-
+	for z = 0, height-1 do
+		for x = 0, width-1 do
+			const cell = cells[x + z * width + 1]
 			for spanIndex = cell.index, cell.index + cell.count - 1 do
 				if areas[spanIndex] == NULL_AREA then
 					distanceToBoundary[spanIndex] = 0
 					continue
 				end
-
-				local span = spans[spanIndex]
+				const span = spans[spanIndex]
 				local neighborCount = 0
 				for direction = 0, 3 do
 					local neighborConnection = getConnection(span, direction)
 					if neighborConnection == NOT_CONNECTED then
 						break
 					end
-
-					local neighborX = x + getDirOffsetX(direction)
-					local neighborZ = z + getDirOffsetY(direction)
-					local neighborCell = cells[neighborX + (neighborZ - 1) * zStride]
-					if not neighborCell then
-						break
-					end
-
-					local neighborSpanIndex = neighborCell.index + neighborConnection
+					const neighborX = x + getDirOffsetX(direction)
+					const neighborZ = z + getDirOffsetY(direction)
+					const neighborCell = cells[neighborX + neighborZ * width + 1]
+					const neighborSpanIndex = neighborCell.index + neighborConnection
 					if areas[neighborSpanIndex] == NULL_AREA then
 						break
 					end
-
 					neighborCount += 1
 				end
-
 				if neighborCount ~= 4 then
 					distanceToBoundary[spanIndex] = 0
 				end
@@ -87,65 +71,46 @@ function Area.erodeWalkableArea(
 		end
 	end
 
-	for z = 1, zSize do
-		for x = 1, xSize do
-			local cell = cells[x + (z - 1) * zStride]
-			if not cell then
-				continue
-			end
-
+	for z = 0, height-1 do
+		for x = 0, width-1 do
+			const cell = cells[x + z * width + 1]
 			for spanIndex = cell.index, cell.index + cell.count - 1 do
-				local span = spans[spanIndex]
+				const span = spans[spanIndex]
 				if getConnection(span, 0) ~= NOT_CONNECTED then
-					local aX = x + getDirOffsetX(0)
-					local aY = z + getDirOffsetY(0)
-					local aCell = cells[aX + (aY - 1) * zStride]
-					if aCell then
-						local aIndex = aCell.index + getConnection(span, 0)
-						local aSpan = spans[aIndex]
-						local newDistance = math.min(distanceToBoundary[aIndex] + 2, 255)
+					const aX = x + getDirOffsetX(0)
+					const aY = z + getDirOffsetY(0)
+					const aIndex = cells[aX + aY * width + 1].index + getConnection(span, 0)
+					const aSpan = spans[aIndex]
+					local newDistance = math.min(distanceToBoundary[aIndex] + 2, 255)
+					if newDistance < distanceToBoundary[spanIndex] then
+						distanceToBoundary[spanIndex] = newDistance
+					end
+					if getConnection(aSpan, 3) ~= NOT_CONNECTED then
+						const bX = aX + getDirOffsetX(3)
+						const bY = aY + getDirOffsetY(3)
+						const bIndex = cells[bX + bY * width + 1].index + getConnection(aSpan, 3)
+						newDistance = math.min(distanceToBoundary[bIndex] + 3, 255)
 						if newDistance < distanceToBoundary[spanIndex] then
 							distanceToBoundary[spanIndex] = newDistance
 						end
-
-						if getConnection(aSpan, 3) ~= NOT_CONNECTED then
-							local bX = aX + getDirOffsetX(3)
-							local bY = aY + getDirOffsetY(3)
-							local bCell = cells[bX + (bY - 1) * zStride]
-							if bCell then
-								local bIndex = bCell.index + getConnection(aSpan, 3)
-								newDistance = math.min(distanceToBoundary[bIndex] + 3, 255)
-								if newDistance < distanceToBoundary[spanIndex] then
-									distanceToBoundary[spanIndex] = newDistance
-								end
-							end
-						end
 					end
 				end
-
 				if getConnection(span, 3) ~= NOT_CONNECTED then
-					local aX = x + getDirOffsetX(3)
-					local aY = z + getDirOffsetY(3)
-					local aCell = cells[aX + (aY - 1) * zStride]
-					if aCell then
-						local aIndex = aCell.index + getConnection(span, 3)
-						local aSpan = spans[aIndex]
-						local newDistance = math.min(distanceToBoundary[aIndex] + 2, 255)
+					const aX = x + getDirOffsetX(3)
+					const aY = z + getDirOffsetY(3)
+					const aIndex = cells[aX + aY * width + 1].index + getConnection(span, 3)
+					const aSpan = spans[aIndex]
+					local newDistance = math.min(distanceToBoundary[aIndex] + 2, 255)
+					if newDistance < distanceToBoundary[spanIndex] then
+						distanceToBoundary[spanIndex] = newDistance
+					end
+					if getConnection(aSpan, 2) ~= NOT_CONNECTED then
+						const bX = aX + getDirOffsetX(2)
+						const bY = aY + getDirOffsetY(2)
+						const bIndex = cells[bX + bY * width + 1].index + getConnection(aSpan, 2)
+						newDistance = math.min(distanceToBoundary[bIndex] + 3, 255)
 						if newDistance < distanceToBoundary[spanIndex] then
 							distanceToBoundary[spanIndex] = newDistance
-						end
-
-						if getConnection(aSpan, 2) ~= NOT_CONNECTED then
-							local bX = aX + getDirOffsetX(2)
-							local bY = aY + getDirOffsetY(2)
-							local bCell = cells[bX + (bY - 1) * zStride]
-							if bCell then
-								local bIndex = bCell.index + getConnection(aSpan, 2)
-								newDistance = math.min(distanceToBoundary[bIndex] + 3, 255)
-								if newDistance < distanceToBoundary[spanIndex] then
-									distanceToBoundary[spanIndex] = newDistance
-								end
-							end
 						end
 					end
 				end
@@ -153,65 +118,46 @@ function Area.erodeWalkableArea(
 		end
 	end
 
-	for z = zSize, 1, -1 do
-		for x = xSize, 1, -1 do
-			local cell = cells[x + (z - 1) * zStride]
-			if not cell then
-				continue
-			end
-
+	for z = height-1, 0, -1 do
+		for x = width-1, 0, -1 do
+			const cell = cells[x + z * width + 1]
 			for spanIndex = cell.index, cell.index + cell.count - 1 do
-				local span = spans[spanIndex]
+				const span = spans[spanIndex]
 				if getConnection(span, 2) ~= NOT_CONNECTED then
-					local aX = x + getDirOffsetX(2)
-					local aY = z + getDirOffsetY(2)
-					local aCell = cells[aX + (aY - 1) * zStride]
-					if aCell then
-						local aIndex = aCell.index + getConnection(span, 2)
-						local aSpan = spans[aIndex]
-						local newDistance = math.min(distanceToBoundary[aIndex] + 2, 255)
+					const aX = x + getDirOffsetX(2)
+					const aY = z + getDirOffsetY(2)
+					const aIndex = cells[aX + aY * width + 1].index + getConnection(span, 2)
+					const aSpan = spans[aIndex]
+					local newDistance = math.min(distanceToBoundary[aIndex] + 2, 255)
+					if newDistance < distanceToBoundary[spanIndex] then
+						distanceToBoundary[spanIndex] = newDistance
+					end
+					if getConnection(aSpan, 1) ~= NOT_CONNECTED then
+						const bX = aX + getDirOffsetX(1)
+						const bY = aY + getDirOffsetY(1)
+						const bIndex = cells[bX + bY * width + 1].index + getConnection(aSpan, 1)
+						newDistance = math.min(distanceToBoundary[bIndex] + 3, 255)
 						if newDistance < distanceToBoundary[spanIndex] then
 							distanceToBoundary[spanIndex] = newDistance
-						end
-
-						if getConnection(aSpan, 1) ~= NOT_CONNECTED then
-							local bX = aX + getDirOffsetX(1)
-							local bY = aY + getDirOffsetY(1)
-							local bCell = cells[bX + (bY - 1) * zStride]
-							if bCell then
-								local bIndex = bCell.index + getConnection(aSpan, 1)
-								newDistance = math.min(distanceToBoundary[bIndex] + 3, 255)
-								if newDistance < distanceToBoundary[spanIndex] then
-									distanceToBoundary[spanIndex] = newDistance
-								end
-							end
 						end
 					end
 				end
-
 				if getConnection(span, 1) ~= NOT_CONNECTED then
-					local aX = x + getDirOffsetX(1)
-					local aY = z + getDirOffsetY(1)
-					local aCell = cells[aX + (aY - 1) * zStride]
-					if aCell then
-						local aIndex = aCell.index + getConnection(span, 1)
-						local aSpan = spans[aIndex]
-						local newDistance = math.min(distanceToBoundary[aIndex] + 2, 255)
+					const aX = x + getDirOffsetX(1)
+					const aY = z + getDirOffsetY(1)
+					const aIndex = cells[aX + aY * width + 1].index + getConnection(span, 1)
+					const aSpan = spans[aIndex]
+					local newDistance = math.min(distanceToBoundary[aIndex] + 1, 255)
+					if newDistance < distanceToBoundary[spanIndex] then
+						distanceToBoundary[spanIndex] = newDistance
+					end
+					if getConnection(aSpan, 0) ~= NOT_CONNECTED then
+						const bX = aX + getDirOffsetX(0)
+						const bY = aY + getDirOffsetY(0)
+						const bIndex = cells[bX + bY * width + 1].index + getConnection(aSpan, 0)
+						newDistance = math.min(distanceToBoundary[bIndex] + 3, 255)
 						if newDistance < distanceToBoundary[spanIndex] then
 							distanceToBoundary[spanIndex] = newDistance
-						end
-
-						if getConnection(aSpan, 0) ~= NOT_CONNECTED then
-							local bX = aX + getDirOffsetX(0)
-							local bY = aY + getDirOffsetY(0)
-							local bCell = cells[bX + (bY - 1) * zStride]
-							if bCell then
-								local bIndex = bCell.index + getConnection(aSpan, 0)
-								newDistance = math.min(distanceToBoundary[bIndex] + 3, 255)
-								if newDistance < distanceToBoundary[spanIndex] then
-									distanceToBoundary[spanIndex] = newDistance
-								end
-							end
 						end
 					end
 				end
@@ -219,7 +165,7 @@ function Area.erodeWalkableArea(
 		end
 	end
 
-	local minBoundaryDistance = erosionRadius * 2
+	const minBoundaryDistance = erosionRadius * 2
 	for spanIndex = 1, heightfield.spanCount do
 		if distanceToBoundary[spanIndex] < minBoundaryDistance then
 			areas[spanIndex] = NULL_AREA
