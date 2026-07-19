@@ -410,7 +410,7 @@ const function delaunayHull(
 		while i < (#tris // 4) do
 			const t = i * 4
 			if tris[t+1] == -1 or tris[t+2] == -1 or tris[t+3] == -1 then
-				context.log('warning', 'delaunayHull: Removing dangling face %d [%d, %d, %d].', i, {tris[t+1]}, {tris[t+2]}, {tris[t+3]})
+				context.log('warning', 'delaunayHull: Removing dangling face %d [%d, %d, %d].', i, tris[t+1], tris[t+2], tris[t+3])
 				tris[t+1] = tris[#tris-3]
 				tris[t+2] = tris[#tris-2]
 				tris[t+3] = tris[#tris-1]
