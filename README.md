@@ -1,20 +1,44 @@
 # Navcast
 
-Navcast is a Luau port of Recast Navigation's [Recast](https://recastnav.com/), a navmesh generation library, with certain caveats and opinionated modifications.
+Navcast is an ongoing project that ports Recast Navigation's [Recast](https://recastnav.com/), a navmesh generation library, to Luau. Navcast aims to provide an open interface for developers in closed Luau ecosystems (e.g. Roblox) to create their own tailored navmesh and pathfinding.
 
-## Details
+## Capabilities
 
-As of now, this is not a "batteries included" navigation library; it was created for advanced users to bring into embedded environments (e.g. Roblox) for full control over navigable geometry and pathfinding capabilities for agents.
+Navcast implements most of the standard Recast build pipeline. It takes input geometry (triangle soup) and outputs useful, parameterized navmesh geometry and metadata. It is currently up to the user to do anything with that geometry. Typically, a pathfinding runtime takes the raw navmesh geometry and metadata and converts it into a suitable runtime navmesh.
 
-This implementation does not even come close to matching the speed and efficiency of Recast. You may not find any use in Navcast if you are unable to generate most of the navmesh in your development environment. Dynamic obstacles will certainly need to be offloaded to your pathfinding runtime.
+Building a new navmesh from scratch does not stray far from the reference material:
+```luau
+const Navcast = require('./Navcast')
 
-This has become a very lengthy project, picked up and put back down over many months. There are some inconsistencies across certain stages of the ported Recast algorithms as my preference for how to approach certain things changed. However, I've done my best to keep the external api as consistent as possible.
+-- 1. Rasterize your input geometry into voxels.
+Navcast.rasterizeTris(...)
 
-Certain functions from Recast are not yet implemented, mostly because they did not seem likely to be used for typical workflows in Luau.
+-- 2. Clean up the raw voxel data.
+Navcast.filterLowHangingWalkableObstacles(...)
+Navcast.filterLedgeSpans(...)
+Navcast.filterWalkableLowHeightSpans(...)
 
-Certain assertions/errors from Recast that are not relevant in Luau are preserved because they impose certain limits that are assumed to be in place for serialization purposes. However, it's very easy to ignore/remove/modify these errors if it makes sense to do so for your own use.
+-- 3. Finalize raw voxel data into discrete, walkable cells with additional metadata.
+Navcast.buildCompactHeightfield(...)
 
-This port was created by hand and has not gone through rigorous testing. If something looks right, but isn't, then it has likely gone unnoticed. "Here be dragons"?
+-- 4. Filter remaining walkable cells.
+Navcast.erodeWalkableArea(...)
+
+-- 5. Build regions, which define contour boundaries for polygonization.
+Navcast.buildDistanceField(...)
+Navcast.buildRegions(...)
+
+-- 6. Extract contours from region and physical boundaries.
+Navcast.buildContours(...)
+
+-- 7. Triangulate the contours to create navmesh polygons.
+Navcast.buildPolyMesh(...)
+
+-- 8. Create mesh detail with higher resolution height data.
+Navcast.buildPolyMeshDetail(...)
+```
+
+Note that there is not just a single `buildNavMesh` function with a big list of options. This is intended; it is up to you to create that `buildNavMesh` function, incorporating Navcast and splicing in your own logic as needed.
 
 ## Modules
 
@@ -24,16 +48,19 @@ This port was created by hand and has not gone through rigorous testing. If some
 - `Extras` - Contains some example logic to work with navmesh data that does not belong in the main `Navcast` module.
 - `RobloxNavcastDemo` - Contains a Recast-inspired demo that runs on the Roblox client showcasing Navcast's main capabilities, using code from the `Extras` module.
 
-## Using Navcast
+## Getting Started
 
-The intended workflow is something like this:
-1. Build navmesh data with `Navcast`.
-2. Serialize whatever results you need for your pathfinding runtime.
-3. Have your pathfinding runtime load the serialized data via streaming in or loading all at once.
+Until there is proper documentation, the best starting point I have to offer is the source code of the Roblox demo. It provides some examples of custom rasterization that handle Roblox geometry better, and showcases two main styles of navmesh generation: tiled and solo generation. Tiled generation is recommended for most cases, especially for runtime usage and parallel capabilities.
 
 `NavcastData` is provided to cover serializing and reading data structures you might need in your runtime, but you can by all means implement this yourself. However, some form of serialization and/or compression is recommended for whatever data you intend to keep, since the plain Navcast build data can be very large.
 
-The demo and source code in `RobloxNavcastDemo` is your best starting point for learning what's available. Proper documentation is not available at this time. Being familiar with the reference material, Recast, may also help you to get started.
+## Known Issues
+
+- There is currently no documentation.
+- Rasterization is very costly. Depending on the input geometry and parameters, this step may cause noticeably degraded performance.
+- In an effort to get things going, many of the ported algorithms across different build stages are not yet well-tuned for Luau. A lot of avoidable heap stress should be expected until things can be refined.
+- Certain functions from Recast are not yet implemented. This is mostly because they did not seem particularly useful to include for typical Luau workflows.
+- Until this project has had some more time in the oven, it should be considered unstable software with yet-to-be-discovered bugs.
 
 ## Credits
 
