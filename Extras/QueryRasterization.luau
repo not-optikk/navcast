@@ -36,6 +36,10 @@ function QueryRasterization.BlockcastRasterize(
 	const raycastParams = RaycastParams.new()
 	raycastParams.RespectCanCollide = true
 
+	if worldRoot:IsA('Workspace') then
+		raycastParams.ExcludeInstances = {worldRoot.Terrain}
+	end
+
 	const blockcastSize = Vector3.new(cellSize, cellHeight, cellSize)
 
 	for index, basePart in baseParts do
