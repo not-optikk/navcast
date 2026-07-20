@@ -5,10 +5,39 @@ const Navcast = require('../Navcast')
 const DebugUtils = require('../DebugUtils')
 const DebugDraw = require('../Extras/DebugDraw')
 const Types = require('./Types')
+const TileBuilder = require('./TileBuilder')
 const Iris = require('./External/Iris')
-const VolumeRasterization = require('../Extras/VolumeRasterization')
-const QueryRasterization = require('../Extras/QueryRasterization')
 Iris.Init()
+
+const WORKER_COUNT = 8
+
+const WorkerOutput = SharedTable.new()
+const Workers: {Actor} = {}
+
+for i = 1, WORKER_COUNT do
+	const actor = Instance.new('Actor')
+	const tileWorker = (script :: any).Parent.Parallel.TileWorker:Clone() :: Instance
+	tileWorker.Parent = actor
+	actor.Parent = script.Parent
+	Workers[i] = actor
+end
+
+local JobQueue: {(worker: Actor) -> ()} = {}
+local JobShiftId = 0
+local JobId = 0
+local ActiveJobCount = 0
+
+const function advanceJobShift()
+	JobShiftId = bit32.band(JobShiftId + 1, 0xff)
+	JobId = 0
+	table.clear(JobQueue)
+end
+
+const function getJobId()
+	local packedJobId = bit32.bor(bit32.lshift(JobShiftId, 24), JobId)
+	JobId = bit32.band(JobId + 1, 0xffffff)
+	return packedJobId
+end
 
 const BUILD_HEIGHTFIELD_LAYERS = false
 const DEBUG_DRAW_QUEUE_BATCH_SIZE = 8
@@ -34,58 +63,23 @@ const DemoState: Types.DemoState = {
 	DrawQueue = {}
 }
 
-local RebuildThread: thread?
-
-const MaterialAreas: {[Enum.Material]: number} = {}
-for index, material in Enum.Material:GetEnumItems() do
-	MaterialAreas[material] = 10 + index + index % 10
-end
-MaterialAreas[Enum.Material.CrackedLava] = Navcast.NULL_AREA
-MaterialAreas[Enum.Material.Air] = Navcast.NULL_AREA
-MaterialAreas[Enum.Material.Water] = Navcast.NULL_AREA
-
-const function getPartArea(part: BasePart): number
-	return MaterialAreas[part.Material]
-end
-
-const function queryAllNavigableParts(): {BasePart}
-	return workspace:QueryDescendants('> BasePart[CanCollide=true]:not(Terrain), > :not(Model:has(> Humanoid)) >> BasePart[CanCollide=true]')
-end
-
-const function queryNavigablePartsInBounds(boundsMin: Vector3, boundsMax: Vector3): {BasePart}
-	const overlapParams = OverlapParams.new()
-	overlapParams.RespectCanCollide = true
-	overlapParams.ExcludeInstances = workspace:QueryDescendants('> Model:has(> Humanoid)') :: {Instance}
-
-	const cframe = CFrame.new((boundsMin + boundsMax) / 2)
-	const size = (boundsMax - boundsMin) + Vector3.one
-	const parts = workspace:GetPartBoundsInBox(cframe, size, overlapParams)
-
-	return parts :: {BasePart}
-end
-
-const function getWorkspaceBounds(): (Vector3, Vector3)
-	const parts = queryAllNavigableParts()
-	if #parts == 0 then
-		return Vector3.zero, Vector3.zero
+const function exportSharedTable(sharedTable: SharedTable): {[any]: any}
+	const result: {[any]: any} = {}
+	for key, value in sharedTable :: any do
+		if typeof(value) == 'SharedTable' then
+			result[key] = exportSharedTable(value)
+		else
+			result[key] = value
+		end
 	end
-	local boundsMin = Vector3.new(math.huge, math.huge, math.huge)
-	local boundsMax = Vector3.new(-math.huge, -math.huge, -math.huge)
-	for _, part in parts do
-		const cframe = part.CFrame
-		const pos = cframe.Position
-		const halfSize = part.Size * 0.5
-		const ws = cframe.XVector:Abs() * halfSize.X + cframe.YVector:Abs() * halfSize.Y + cframe.ZVector:Abs() * halfSize.Z
-		boundsMin = Vector3.min(boundsMin, pos - ws)
-		boundsMax = Vector3.max(boundsMax, pos + ws)
-	end
-	return boundsMin, boundsMax
+	return result
 end
 
-const function worldToTileCoords(worldPosition: Vector3, polyMeshOrigin: Vector3, tileSize: number, cellSize: number): Vector3
-	const tileSizeWorld = Vector3.new(1, 0, 1) * tileSize * cellSize
-	const toTileCoords = (worldPosition - polyMeshOrigin) // tileSizeWorld
-	return Vector3.new(toTileCoords.X, toTileCoords.Z, 0)
+const function worldToTileCoords(worldPosition: Vector3, worldOrigin: Vector3, tileSize: number, cellSize: number): Vector3
+	const tileSizeWorld = tileSize * cellSize
+	const tileX = (worldPosition.X - worldOrigin.X) // tileSizeWorld
+	const tileZ = (worldPosition.Z - worldOrigin.Z) // tileSizeWorld
+	return Vector3.new(tileX, tileZ, 0)
 end
 
 const function getViewerPosition(): Vector3
@@ -105,98 +99,9 @@ const function getViewerPosition(): Vector3
 	return camera.Focus.Position
 end
 
-const function getViewerTileCoords(polyMeshOrigin: Vector3, tileSize: number, cellSize: number): Vector3
+const function getViewerTileCoords(worldOrigin: Vector3, tileSize: number, cellSize: number): Vector3
 	const worldPosition = getViewerPosition()
-	return worldToTileCoords(worldPosition, polyMeshOrigin, tileSize, cellSize)
-end
- 
-const function rasterizeParts(
-	context: Navcast.BuildContext,
-	heightfield: Navcast.Heightfield,
-	baseParts: {BasePart},
-	walkableClimb: number
-)
-	context.startTimer('RasterizeParts')
-
-	const partInputParams: { [Enum.PartType]: { Centers: {CFrame}, Sizes: {Vector3}, Areas: {number} } } = {
-		[Enum.PartType.Block] = { Centers = {}, Sizes = {}, Areas = {} },
-		[Enum.PartType.Wedge] = { Centers = {}, Sizes = {}, Areas = {} },
-		[Enum.PartType.CornerWedge] = { Centers = {}, Sizes = {}, Areas = {} },
-		[Enum.PartType.Cylinder] = { Centers = {}, Sizes = {}, Areas = {} }
-	}
-
-	const sphereInputParams = { Centers = {}, Radii = {}, Areas = {} }
-	const otherPartParams = { Parts = {}, Areas = {} }
-
-	-- Sorting by height is necessary to help rasterization produce more
-	-- accurate area ids.
-	const function getTop(part: BasePart)
-		const cframe = part.CFrame
-		const halfSize = part.Size * 0.5
-		return cframe.Position.Y + math.abs((cframe.XVector:Abs() * halfSize + cframe.YVector:Abs() * halfSize + cframe.ZVector:Abs() * halfSize).Y)
-	end
-	table.sort(baseParts, function(part0: BasePart, part1: BasePart)
-		return getTop(part0) < getTop(part1)
-	end)
-
-	for _, part in baseParts do
-		const areaId = getPartArea(part)
-		if part:IsA('Part') then
-			const halfSize = part.Size / 2
-			const center = part.CFrame
-			const shape = part.Shape
-			const params = partInputParams[shape]
-			if params then
-				table.insert(params.Centers, center)
-				table.insert(params.Sizes, halfSize)
-				table.insert(params.Areas, areaId)
-			elseif shape == Enum.PartType.Ball then
-				table.insert(sphereInputParams.Centers, center.Position)
-				table.insert(sphereInputParams.Radii, math.min(halfSize.X, halfSize.Y, halfSize.Z))
-				table.insert(sphereInputParams.Areas, areaId)
-			end
-		else
-			table.insert(otherPartParams.Parts, part)
-			table.insert(otherPartParams.Areas, areaId)
-		end
-	end
-
-	for partType, inputParams in partInputParams do
-		const centers = inputParams.Centers
-		const sizes = inputParams.Sizes
-		const areas = inputParams.Areas
-		if partType == Enum.PartType.Block then
-			VolumeRasterization.RasterizeBoxes(context, heightfield, centers, sizes, areas, walkableClimb)
-		elseif partType == Enum.PartType.Wedge then
-			VolumeRasterization.RasterizeWedges(context, heightfield, centers, sizes, areas, walkableClimb)
-		elseif partType == Enum.PartType.CornerWedge then
-			VolumeRasterization.RasterizeCornerWedges(context, heightfield, centers, sizes, areas, walkableClimb)
-		elseif partType == Enum.PartType.Cylinder then
-			VolumeRasterization.RasterizeCylinders(context, heightfield, centers, sizes, areas, walkableClimb)
-		end
-	end
-	
-	VolumeRasterization.RasterizeSpheres(
-		context,
-		heightfield,
-		sphereInputParams.Centers,
-		sphereInputParams.Radii,
-		sphereInputParams.Areas,
-		walkableClimb
-	)
-
-	QueryRasterization.BlockcastRasterize(
-		context,
-		workspace,
-		heightfield,
-		otherPartParams.Parts,
-		otherPartParams.Areas,
-		walkableClimb
-	)
-
-	context.stopTimer('RasterizeParts')
-
-	return heightfield
+	return worldToTileCoords(worldPosition, worldOrigin, tileSize, cellSize)
 end
 
 const function destroyUnusedDrawContexts()
@@ -249,35 +154,35 @@ end
 
 const function drawIntermediates(debugDraw: DebugDraw.DebugDraw, drawMode: string, intermediates: Types.DemoIntermediates)
 	const commands: {DebugUtils.DrawCommand} = {}
-	if drawMode == 'heightfield' then
+	if drawMode == 'heightfield' and intermediates.Heightfield ~= nil then
 		DebugUtils.drawHeightfieldSolid(commands, intermediates.Heightfield)
 	end
-	if drawMode == 'heightfieldWalkable' then
+	if drawMode == 'heightfieldWalkable' and intermediates.Heightfield ~= nil then
 		DebugUtils.drawHeightfieldWalkable(commands, intermediates.Heightfield)
 	end
-	if drawMode == 'compactHeightfield' then
+	if drawMode == 'compactHeightfield' and intermediates.CompactHeightfield ~= nil then
 		DebugUtils.drawCompactHeightfieldSolid(commands, intermediates.CompactHeightfield)
 	end
-	if drawMode == 'compactDistance' then
+	if drawMode == 'compactDistance' and intermediates.CompactHeightfield ~= nil then
 		DebugUtils.drawCompactHeightfieldDistances(commands, intermediates.CompactHeightfield)
 	end
-	if drawMode == 'compactRegions' then
+	if drawMode == 'compactRegions' and intermediates.CompactHeightfield ~= nil then
 		DebugUtils.drawCompactHeightfieldRegions(commands, intermediates.CompactHeightfield)
 	end
-	if drawMode == 'regionConnections' then
+	if drawMode == 'regionConnections' and intermediates.CompactHeightfield ~= nil and intermediates.ContourSet ~= nil then
 		DebugUtils.drawCompactHeightfieldRegions(commands, intermediates.CompactHeightfield)
 		DebugUtils.drawRegionConnections(commands, intermediates.ContourSet)
 	end
 	if drawMode == 'heightfieldLayers' and intermediates.HeightfieldLayerSet ~= nil then
 		DebugUtils.drawHeightfieldLayers(commands, intermediates.HeightfieldLayerSet)
 	end
-	if drawMode == 'rawContours' then
+	if drawMode == 'rawContours' and intermediates.ContourSet ~= nil then
 		DebugUtils.drawRawContours(commands, intermediates.ContourSet, 1)
 	end
-	if drawMode == 'contours' then
+	if drawMode == 'contours' and intermediates.ContourSet ~= nil then
 		DebugUtils.drawSimplifiedContours(commands, intermediates.ContourSet)
 	end
-	if drawMode == 'bothContours' then
+	if drawMode == 'bothContours' and intermediates.ContourSet ~= nil then
 		DebugUtils.drawRawContours(commands, intermediates.ContourSet, 0.5)
 		DebugUtils.drawSimplifiedContours(commands, intermediates.ContourSet)
 	end
@@ -288,7 +193,7 @@ const function drawIntermediates(debugDraw: DebugDraw.DebugDraw, drawMode: strin
 		DebugUtils.drawPolyMeshDetail(commands, intermediates.PolyMeshDetail)
 	end
 	if drawMode == 'polyMeshAdjacency' then
-		DebugUtils.drawPolyMeshNeighbors(commands, intermediates.PolyMesh, intermediates.Heightfield.cellHeight * 3)
+		DebugUtils.drawPolyMeshNeighbors(commands, intermediates.PolyMesh, intermediates.PolyMesh.cellHeight * 3)
 	end
 	debugDraw:ExecuteDrawCommands(commands)
 end
@@ -322,181 +227,16 @@ const function updateDrawMode(newMode: string)
 	end
 end
 
-const function buildCommon(
-	context: Navcast.BuildContext,
-	options: Types.DemoBuildOptions,
-	heightfield: Navcast.Heightfield,
-	parts: {BasePart}
-): Types.DemoIntermediates
-	rasterizeParts(context, heightfield, parts, options.WalkableClimb)
-
-	context.startTimer('Filter')
-	if options.FilterLowHangingWalkableObstacles then
-		Navcast.filterLowHangingWalkableObstacles(context, heightfield, options.WalkableClimb)
-	end
-	if options.FilterLedgeSpans then
-		Navcast.filterLedgeSpans(context, heightfield, options.WalkableHeight, options.WalkableClimb)
-	end
-	if options.FilterWalkableLowHeightSpans then
-		Navcast.filterWalkableLowHeightSpans(context, heightfield, options.WalkableHeight)
-	end
-	context.stopTimer('Filter')
-
-	const compactHeightfield = Navcast.buildCompactHeightfield(
-		context,
-		heightfield,
-		options.WalkableHeight,
-		options.WalkableClimb
-	)
-
-	Navcast.erodeWalkableArea(context, compactHeightfield, options.WalkableRadius)
-
-	local heightfieldLayerSet: Navcast.HeightfieldLayerSet?
-	if BUILD_HEIGHTFIELD_LAYERS then
-		heightfieldLayerSet = Navcast.buildHeightfieldLayers(
-			context,
-			compactHeightfield,
-			options.BorderSize,
-			options.WalkableHeight
-		)
-	end
-
-	context.startTimer('BuildRegions')
-	if options.Partitioning == 'monotone' then
-		Navcast.buildRegionsMonotone(
-			context,
-			compactHeightfield,
-			options.BorderSize,
-			options.MinRegionArea,
-			options.MergeRegionArea
-		)
-	elseif options.Partitioning == 'watershed' then
-		Navcast.buildDistanceField(context, compactHeightfield)
-		Navcast.buildRegions(
-			context,
-			compactHeightfield,
-			options.BorderSize,
-			options.MinRegionArea,
-			options.MergeRegionArea
-		)
-	elseif options.Partitioning == 'layers' then
-		Navcast.buildLayerRegions(
-			context,
-			compactHeightfield,
-			options.BorderSize,
-			options.MinRegionArea
-		)
-	end
-	context.stopTimer('BuildRegions')
-
-	const contourSet = Navcast.buildContours(
-		context,
-		compactHeightfield,
-		options.MaxSimplificationError,
-		options.MaxEdgeLength
-	)
-
-	const polyMesh = Navcast.buildPolyMesh(context, contourSet, options.MaxVertsPerPoly)
-
-	const polyMeshDetail = Navcast.buildPolyMeshDetail(
-		context,
-		polyMesh,
-		compactHeightfield,
-		options.DetailSampleDistance,
-		options.DetailSampleMaxError
-	)
-
-	const intermediates: Types.DemoIntermediates = {
-		Heightfield = heightfield,
-		CompactHeightfield = compactHeightfield,
-		ContourSet = contourSet,
-		PolyMesh = polyMesh,
-		PolyMeshDetail = polyMeshDetail,
-		HeightfieldLayerSet = heightfieldLayerSet
-	}
-	
-	return intermediates
+const function rebuildTileAt(context: Navcast.BuildContext, buildInput: Types.DemoBuildInput, tileCoords: Vector3)
+	table.insert(JobQueue, function(worker: Actor)
+		worker:SendMessage('BuildTile', WorkerOutput, getJobId(), buildInput, tileCoords.X, tileCoords.Y)
+	end)
 end
 
-const function rebuildTile(
-	context: Navcast.BuildContext,
-	options: Types.DemoBuildOptions,
-	tileBoundsMin: Vector3,
-	tileBoundsMax: Vector3
-): Types.DemoIntermediates
-	context.startTimer('BuildTile')
-	const borderPadding = Vector3.new(options.BorderSize, 0, options.BorderSize)
-	const expandedBoundsMin = tileBoundsMin - borderPadding
-	const expandedBoundsMax = tileBoundsMax + borderPadding
-
-	context.startTimer('QueryTileParts')
-	const parts = queryNavigablePartsInBounds(expandedBoundsMin, expandedBoundsMax)
-	context.stopTimer('QueryTileParts')
-
-	const heightfieldWidth = math.floor(options.TileSize + options.BorderSize * 2)
-	const heightfieldHeight = math.floor(options.TileSize + options.BorderSize * 2)
-	const heightfield = Navcast.createHeightfield(
-		context,
-		heightfieldWidth,
-		heightfieldHeight,
-		expandedBoundsMin :: any,
-		expandedBoundsMax :: any,
-		options.CellSize,
-		options.CellHeight
-	)
-
-	const intermediates = buildCommon(context, options, heightfield, parts)
-	context.stopTimer('BuildTile')
-
-	return intermediates
-end
-
-const function createBuildInput(options: Types.DemoBuildOptions): Types.DemoBuildInput
-	const worldBoundsMin, worldBoundsMax = getWorkspaceBounds()
-	return {
-		BoundsMin = worldBoundsMin,
-		BoundsMax = worldBoundsMax,
-		BuildOptions = table.clone(options)
-	}
-end
-
-const function rebuildTileAt(
-	context: Navcast.BuildContext,
-	buildInput: Types.DemoBuildInput,
-	tileCoords: Vector3
-)
-	const options = buildInput.BuildOptions
-	const worldBoundsMin, worldBoundsMax = buildInput.BoundsMin, buildInput.BoundsMax
-	const tileX, tileZ = tileCoords.X, tileCoords.Y
-	const tileSizeWorld = options.TileSize * options.CellSize
-	const tileBoundsMin = Vector3.new(
-		worldBoundsMin.X + tileX * tileSizeWorld,
-		worldBoundsMin.Y,
-		worldBoundsMin.Z + tileZ * tileSizeWorld
-	)
-	const tileBoundsMax = Vector3.new(
-		worldBoundsMin.X + (tileX + 1) * tileSizeWorld,
-		worldBoundsMax.Y,
-		worldBoundsMin.Z + (tileZ + 1) * tileSizeWorld
-	)
-	const intermediates = rebuildTile(context, options, tileBoundsMin, tileBoundsMax)
-	local result = DemoState.Result :: Types.TileDemoResult
-	if result == nil or result.Type ~= 'tile' then
-		clearAllDrawnIntermediates()
-		result = {
-			Type = 'tile' :: 'tile',
-			Input = buildInput,
-			Tiles = {}
-		} :: Types.TileDemoResult
-		DemoState.Result = result
-	end
-
-	result.Tiles[tileCoords] = {
-		Intermediates = intermediates
-	}
-
-	const debugDraw = getDebugDrawForTile(tileCoords)
-	DemoState.DrawQueue[debugDraw] = intermediates
+const function rebuildSolo(context: Navcast.BuildContext, buildInput: Types.DemoBuildInput)
+	table.insert(JobQueue, function(worker: Actor)
+		worker:SendMessage('BuildSolo', WorkerOutput, getJobId(), buildInput)
+	end)
 end
 
 const function rebuildAllTiles(context: Navcast.BuildContext, buildInput: Types.DemoBuildInput)
@@ -519,64 +259,23 @@ const function rebuildAllTiles(context: Navcast.BuildContext, buildInput: Types.
 		tiles[i], tiles[j] = tiles[j], tiles[i]
 	end
 
-	if DemoState.Result == nil or DemoState.Result.Type ~= 'tile' then
-		DemoState.Result = {
-			Type = 'tile' :: 'tile',
-			Input = buildInput,
-			Tiles = {}
-		} :: Types.TileDemoResult
-	end
-
-	if DemoState.Result and DemoState.Result.Type == 'tile' then
-		table.clear(DemoState.Result.Tiles)
-	end
-
-	clearAllDrawnIntermediates()
 	for _, tileCoords in tiles do
 		rebuildTileAt(context, buildInput, tileCoords)
-		task.wait()
 	end
 end
 
-const function rebuildSolo(context: Navcast.BuildContext, buildInput: Types.DemoBuildInput)
-	context.startTimer('BuildSolo')
-	const options = buildInput.BuildOptions
-	const boundsMin, boundsMax = buildInput.BoundsMin, buildInput.BoundsMax
-
-	context.startTimer('QueryAllNavigableParts')
-	const parts = queryAllNavigableParts()
-	context.stopTimer('QueryAllNavigableParts')
-
-	const width, height = Navcast.calculateGridSize(boundsMin :: any, boundsMax :: any, options.CellSize)
-	const heightfield = Navcast.createHeightfield(
-		context,
-		width,
-		height,
-		boundsMin :: any,
-		boundsMax :: any,
-		options.CellSize,
-		options.CellHeight
-	)
-
-	const intermediates = buildCommon(context, options, heightfield, parts)
-	context.stopTimer('BuildSolo')
-
-	DemoState.Result = {
-		Type = 'solo' :: 'solo',
-		Input = buildInput,
-		Intermediates = intermediates
-	} :: Types.SoloDemoResult
-	
+const function startNewBuild(options: Types.DemoBuildOptions): Types.DemoBuildInput
 	clearAllDrawnIntermediates()
-	context.startTimer('DrawSolo')
-	DemoState.DrawQueue[DemoState.DrawContexts.Solo] = intermediates
-	context.stopTimer('DrawSolo')
+	advanceJobShift()
+	return TileBuilder.createBuildInput(options)
 end
 
 const function drawDemoWindow()
 	const demoType = Iris.State('tile')
 	const cellSize = Iris.State(1)
 	const cellHeight = Iris.State(1)
+	const rasterizeTerrain = Iris.State(true)
+	const terrainMaxSearchRange = Iris.State(512)
 	const agentHeight = Iris.State(5)
 	const agentMaxClimb = Iris.State(1.2)
 	const agentRadius = Iris.State(1)
@@ -589,9 +288,10 @@ const function drawDemoWindow()
 	const filterWalkableLowHeightSpans = Iris.State(true)
 	const maxEdgeLength = Iris.State(12) 
 	const maxEdgeError = Iris.State(1.3)
-	const vertsPerPoly = Iris.State(6) 
+	const vertsPerPoly = Iris.State(6)
 	const sampleDistance = Iris.State(6)
 	const maxSampleError = Iris.State(1)
+	const preserveAllIntermediates = Iris.State(true)
 	const drawMode = Iris.State(DemoState.DrawMode)
 	const buildAllTiles = Iris.State(true)
 	const reuseLastInputBounds = Iris.State(true)
@@ -602,7 +302,7 @@ const function drawDemoWindow()
 		const demoType = demoType:get()
 		const walkableRadius = agentRadius:get() // cellSize:get()
 		const tileSize = if demoType == 'tile' then tileSize:get() else 0
-		const borderSize = if demoType == 'tile' then walkableRadius + 4 else 0
+		const borderSize = if demoType == 'tile' then walkableRadius + (4 // cellSize:get()) else 0
 		return {
 			CellSize = cellSize:get(),
 			CellHeight = cellHeight:get(),
@@ -622,10 +322,12 @@ const function drawDemoWindow()
 			MaxEdgeLength = maxEdgeLength:get() // cellHeight:get(),
 			MaxVertsPerPoly = vertsPerPoly:get(),
 			DetailSampleDistance = if sampleDistance:get() < 0.9 then 0 else cellSize:get() * sampleDistance:get(),
-			DetailSampleMaxError = cellSize:get() * maxSampleError:get()
+			DetailSampleMaxError = cellSize:get() * maxSampleError:get(),
+			PreserveAllIntermediates = preserveAllIntermediates:get(),
+			RasterizeTerrain = rasterizeTerrain:get(),
+			TerrainMaxSearchRange = terrainMaxSearchRange:get(),
 		}
 	end
-	
 	Iris.Window({'Properties'}, { size = Iris.State(Vector2.new(400, 500)), position = Iris.State(Vector2.new(0, 0)) })
 	do
 		Iris.Combo({ 'Demo Type' }, { index = demoType })
@@ -638,6 +340,13 @@ const function drawDemoWindow()
 		do
 			Iris.SliderNum({ 'Cell Size', 0.1, 0.1, 2.0 }, { number = cellSize })
 			Iris.SliderNum({ 'Cell Height', 0.1, 0.1, 2.0 }, { number = cellHeight })
+			Iris.Separator()
+			Iris.Checkbox({ 'Rasterize Terrain' }, { isChecked = rasterizeTerrain })
+			if rasterizeTerrain:get() then
+				if Iris.InputNum({ 'Terrain Max Search Range', 1, 1, 1024 }, { number = terrainMaxSearchRange }).hovered() then
+					Iris.Tooltip('The max empty distance (in full studs) to search above and below the last detected terrain for more terrain.')
+				end
+			end
 		end
 		Iris.End()
 		Iris.Tree({'Agent'}, { isUncollapsed = Iris.State(true) })
@@ -700,6 +409,9 @@ const function drawDemoWindow()
 			Iris.End()
 		end
 		Iris.Separator()
+		if Iris.Checkbox({ 'Preserve All Intermediates*' }, { isChecked = preserveAllIntermediates }).hovered() then
+			Iris.Tooltip({ 'If false, all intermediates but the poly mesh and poly mesh detail\nwill be discarded after building.\n\n*Intermediate data consumes a lot of memory. It is recommended to\n turn this off if building all tiles or large solo meshes.' })
+		end
 		Iris.SameLine()
 		do
 			const context = Navcast.DefaultBuildContext
@@ -707,52 +419,51 @@ const function drawDemoWindow()
 				const liveRebuildDebounce = Iris.State(0)
 				if time() - liveRebuildDebounce:get() > (tileSize:get() / 64) then
 					liveRebuildDebounce:set(time())
-					if RebuildThread and coroutine.status(RebuildThread) ~= 'dead' then
-						task.cancel(RebuildThread)
+					const options = collectOptions()
+					const lastResult = DemoState.Result
+					local buildInput: Types.DemoBuildInput
+					local didReuseLastBounds = false
+					if lastResult and lastResult.Type == 'tile' and reuseLastInputBounds:get() then
+						buildInput = table.clone(lastResult.Input)
+						buildInput.BuildOptions = options
+						didReuseLastBounds = true
 					end
-					RebuildThread = task.spawn(function()
-						const options = collectOptions()
-						const lastResult = DemoState.Result
-						local buildInput: Types.DemoBuildInput
-						local didReuseLastBounds = false
-						if lastResult and lastResult.Type == 'tile' and reuseLastInputBounds:get() then
-							buildInput = table.clone(lastResult.Input)
-							buildInput.BuildOptions = options
-							didReuseLastBounds = true
-						end
-						if not buildInput then
-							context.log('info', 'Creating new build input')
-							buildInput = createBuildInput(options)
-						end
-						const viewerPosition = getViewerPosition()
-						const tileSizeWorld = Vector3.new(options.TileSize, 0, options.TileSize) * options.CellSize
-						const viewerMinBounds, viewerMaxBounds =
-							Vector3.max(buildInput.BoundsMin, viewerPosition - tileSizeWorld),
-							Vector3.min(buildInput.BoundsMax, viewerPosition + tileSizeWorld)
-						const minTileCoords, maxTileCoords =
-							worldToTileCoords(viewerMinBounds, buildInput.BoundsMin, options.TileSize, options.CellSize),
-							worldToTileCoords(viewerMaxBounds, buildInput.BoundsMin, options.TileSize, options.CellSize)
-						
-						local numRebuiltTiles = 0
-						for tileX = minTileCoords.X, maxTileCoords.X do
-							for tileZ = minTileCoords.Y, maxTileCoords.Y do
-								const tileCoords = Vector3.new(tileX, tileZ, 0)
-								if lastResult == nil or lastResult.Type ~= 'tile' or lastResult.Tiles[tileCoords] == nil then
-									rebuildTileAt(context, buildInput, Vector3.new(tileX, tileZ, 0))
-									numRebuiltTiles += 1
-									task.wait()
-								end
-							end
-						end
+					if not buildInput then
+						context.log('info', 'Creating new build input')
+						buildInput = startNewBuild(options)
+						DemoState.Result = {
+							Type = 'tile',
+							Input = buildInput,
+							Tiles = {}
+						}
+					end
+					const viewerPosition = getViewerPosition()
+					const tileSizeWorld = Vector3.new(options.TileSize, 0, options.TileSize) * options.CellSize
+					const viewerMinBounds, viewerMaxBounds =
+						Vector3.max(buildInput.BoundsMin, viewerPosition - tileSizeWorld),
+						Vector3.min(buildInput.BoundsMax, viewerPosition + tileSizeWorld)
+					const minTileCoords, maxTileCoords =
+						worldToTileCoords(viewerMinBounds, buildInput.BoundsMin, options.TileSize, options.CellSize),
+						worldToTileCoords(viewerMaxBounds, buildInput.BoundsMin, options.TileSize, options.CellSize)
 
-						if numRebuiltTiles > 0 then
-							if didReuseLastBounds then
-								context.log('info', 'Rebuilt %d tiles using last computed world bounds', numRebuiltTiles)
-							else
-								context.log('info', 'Rebuilt %d tiles', numRebuiltTiles)
+					local numRebuiltTiles = 0
+					for tileX = minTileCoords.X, maxTileCoords.X do
+						for tileZ = minTileCoords.Y, maxTileCoords.Y do
+							const tileCoords = Vector3.new(tileX, tileZ, 0)
+							if lastResult == nil or lastResult.Type ~= 'tile' or lastResult.Tiles[tileCoords] == nil then
+								rebuildTileAt(context, buildInput, Vector3.new(tileX, tileZ, 0))
+								numRebuiltTiles += 1
 							end
 						end
-					end)
+					end
+
+					if numRebuiltTiles > 0 then
+						if didReuseLastBounds then
+							context.log('info', 'Rebuilding %d tiles using last computed world bounds', numRebuiltTiles)
+						else
+							context.log('info', 'Rebuilding %d tiles', numRebuiltTiles)
+						end
+					end
 				end
 			end
 			const buildButton = Iris.Button('Build')
@@ -760,54 +471,60 @@ const function drawDemoWindow()
 				if liveBuildTiles:get() and demoType:get() == 'tile' then
 					context.log('warning', 'Disable "Live Build Tiles" before using "Build" option.')
 				else
-					if RebuildThread and coroutine.status(RebuildThread) ~= 'dead' then
-						task.cancel(RebuildThread)
-					end
-					RebuildThread = task.spawn(function()
-						const options = collectOptions()
-						if demoType:get() == 'tile' then
-							if buildAllTiles:get() then
-								const buildInput = createBuildInput(options)
-								context.log('info', 'Rebuilding all tiles...')
-								rebuildAllTiles(context, buildInput)
-								context.log('info', 'Done!')
-							else
-								const lastResult = DemoState.Result
-								local buildInput: Types.DemoBuildInput
-								local didReuseLastBounds = false
-								if lastResult and lastResult.Type == 'tile' and reuseLastInputBounds:get() then
-									buildInput = table.clone(lastResult.Input)
-									buildInput.BuildOptions = options
-									didReuseLastBounds = true
-								end
-								if not buildInput then
-									context.log('info', 'Creating new build input')
-									buildInput = createBuildInput(options)
-								end
-								const tileCoords = getViewerTileCoords(
-									buildInput.BoundsMin,
-									buildInput.BuildOptions.TileSize,
-									buildInput.BuildOptions.CellSize
-								)
-								if didReuseLastBounds then
-									context.log('info', 'Rebuilding tile (%d,%d) using last computed world bounds', tileCoords.X, tileCoords.Y)
-								else
-									context.log('info', 'Rebuilding tile (%d,%d)', tileCoords.X, tileCoords.Y)
-								end
-								rebuildTileAt(
-									context,
-									buildInput,
-									tileCoords
-								)
-								context.log('info', 'Done!')
+					const options = collectOptions()
+					if demoType:get() == 'tile' then
+						if buildAllTiles:get() then
+							const buildInput = startNewBuild(options)
+							context.log('info', 'Rebuilding all tiles...')
+							DemoState.Result = DemoState.Result or {
+								Type = 'tile',
+								Input = buildInput,
+								Tiles = {}
+							}
+							rebuildAllTiles(context, buildInput)
+						else
+							const lastResult = DemoState.Result
+							local buildInput: Types.DemoBuildInput
+							local didReuseLastBounds = false
+							if lastResult and lastResult.Type == 'tile' and reuseLastInputBounds:get() then
+								buildInput = table.clone(lastResult.Input)
+								buildInput.BuildOptions = options
+								didReuseLastBounds = true
 							end
-						elseif demoType:get() == 'solo' then
-							const buildInput = createBuildInput(options)
-							context.log('info', 'Rebuilding solo mesh...')
-							rebuildSolo(context, buildInput)
-							context.log('info', 'Done!')
+							if not buildInput then
+								context.log('info', 'Starting new build')
+								buildInput = startNewBuild(options)
+							end
+							DemoState.Result = lastResult or {
+								Type = 'tile',
+								Input = buildInput,
+								Tiles = {}
+							}
+							const tileCoords = getViewerTileCoords(
+								buildInput.BoundsMin,
+								buildInput.BuildOptions.TileSize,
+								buildInput.BuildOptions.CellSize
+							)
+							if didReuseLastBounds then
+								context.log('info', 'Rebuilding tile (%d,%d) using last computed world bounds', tileCoords.X, tileCoords.Y)
+							else
+								context.log('info', 'Rebuilding tile (%d,%d)', tileCoords.X, tileCoords.Y)
+							end
+							rebuildTileAt(
+								context,
+								buildInput,
+								tileCoords
+							)
 						end
-					end)
+					elseif demoType:get() == 'solo' then
+						const buildInput = startNewBuild(options)
+						DemoState.Result = {
+							Type = 'solo' :: 'solo',
+							Input = buildInput
+						}
+						context.log('info', 'Rebuilding solo mesh...')
+						rebuildSolo(context, buildInput)
+					end
 				end
 			end
 			const clearButton = Iris.Button('Clear')
@@ -815,9 +532,7 @@ const function drawDemoWindow()
 				if DemoState.Result == nil then
 					context.log('info', 'Nothing to clear!')
 				else
-					if RebuildThread and coroutine.status(RebuildThread) ~= 'dead' then
-						task.cancel(RebuildThread)
-					end
+					advanceJobShift()
 					clearAllDrawnIntermediates()
 					DemoState.Result = nil
 					context.log('info', 'Cleared!')
@@ -855,18 +570,20 @@ const function drawDemoWindow()
 
 		Iris.Tree({'Draw'}, { isUncollapsed = Iris.State(true) })
 		do
-			Iris.RadioButton({'Voxels', 'heightfield'}, { index = drawMode })
-			Iris.RadioButton({'Walkable Voxels', 'heightfieldWalkable'}, { index = drawMode })
-			if BUILD_HEIGHTFIELD_LAYERS then
-				Iris.RadioButton({'Heightfield Layers', 'heightfieldLayers'}, { index = drawMode })
+			if preserveAllIntermediates:get() then
+				Iris.RadioButton({'Voxels', 'heightfield'}, { index = drawMode })
+				Iris.RadioButton({'Walkable Voxels', 'heightfieldWalkable'}, { index = drawMode })
+				if BUILD_HEIGHTFIELD_LAYERS then
+					Iris.RadioButton({'Heightfield Layers', 'heightfieldLayers'}, { index = drawMode })
+				end
+				Iris.RadioButton({'Compact', 'compactHeightfield'}, { index = drawMode })
+				Iris.RadioButton({'Compact Distance', 'compactDistance'}, { index = drawMode })
+				Iris.RadioButton({'Compact Regions', 'compactRegions'}, { index = drawMode })
+				Iris.RadioButton({'Region Connections', 'regionConnections'}, { index = drawMode })
+				Iris.RadioButton({'Raw Contours', 'rawContours'}, { index = drawMode })
+				Iris.RadioButton({'Both Contours', 'bothContours'}, { index = drawMode })
+				Iris.RadioButton({'Contours', 'contours'}, { index = drawMode })
 			end
-			Iris.RadioButton({'Compact', 'compactHeightfield'}, { index = drawMode })
-			Iris.RadioButton({'Compact Distance', 'compactDistance'}, { index = drawMode })
-			Iris.RadioButton({'Compact Regions', 'compactRegions'}, { index = drawMode })
-			Iris.RadioButton({'Region Connections', 'regionConnections'}, { index = drawMode })
-			Iris.RadioButton({'Raw Contours', 'rawContours'}, { index = drawMode })
-			Iris.RadioButton({'Both Contours', 'bothContours'}, { index = drawMode })
-			Iris.RadioButton({'Contours', 'contours'}, { index = drawMode })
 			Iris.RadioButton({'Poly Mesh', 'polyMesh'}, { index = drawMode })
 			Iris.RadioButton({'Poly Mesh Detail', 'polyMeshDetail'}, { index = drawMode })
 			Iris.RadioButton({'Poly Mesh Adjacency', 'polyMeshAdjacency'}, { index = drawMode })
@@ -894,8 +611,81 @@ const function updateDrawQueue()
 	end
 end
 
+const function updateBuildQueue()
+	if #JobQueue > 0 and ActiveJobCount == 0 then
+		for i = 1, WORKER_COUNT do
+			const startJob = table.remove(JobQueue, 1)
+			if startJob ~= nil then
+				startJob(Workers[i])
+				ActiveJobCount += 1
+			else
+				break
+			end
+		end
+	end
+end
+
+type SoloBuild = {
+	Type: 'solo',
+	Intermediates: Types.DemoIntermediates
+}
+
+type TileBuild = {
+	Type: 'tile',
+	TileCoords: Vector3,
+	Intermediates: Types.DemoIntermediates
+}
+
+type Build = SoloBuild | TileBuild
+
+const function updateResult()
+	const result = DemoState.Result
+	const drawQueue = DemoState.DrawQueue
+	const context = Navcast.DefaultBuildContext
+	local completedJobs = 0
+	local builtTiles = 0
+	for jobId: number, build: Build in WorkerOutput :: any do
+		completedJobs += 1
+		if result == nil then
+			continue
+		end
+		if bit32.rshift(jobId, 24) ~= JobShiftId then
+			continue
+		end
+		if build.Type == 'solo' then
+			if result.Type == 'solo' then
+				builtTiles += 1
+				build = exportSharedTable(build :: any)
+				result.Intermediates = build.Intermediates
+				const debugDraw = DemoState.DrawContexts.Solo
+				drawQueue[debugDraw] = build.Intermediates
+			end
+		elseif build.Type == 'tile' then
+			if result.Type == 'tile' then
+				builtTiles += 1
+				build = exportSharedTable(build :: any)
+				const tileCoords = build.TileCoords
+				result.Tiles[tileCoords] = build
+				const debugDraw = getDebugDrawForTile(tileCoords)
+				if debugDraw then
+					drawQueue[debugDraw] = build.Intermediates
+				end
+			end
+		end
+	end
+	if builtTiles > 0 then
+		context.log('info', 'Built %d new tiles.', builtTiles)
+	end
+	if completedJobs > 0 then
+		ActiveJobCount -= completedJobs
+	end
+	SharedTable.clear(WorkerOutput)
+end
+
 const function navcastDemo()
 	drawDemoWindow()
+	updateBuildQueue()
+	updateResult()
 	updateDrawQueue()
 end
 

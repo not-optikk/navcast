@@ -22,6 +22,9 @@ export type DemoBuildOptions = {
 	FilterLowHangingWalkableObstacles: boolean,
 	FilterLedgeSpans: boolean,
 	FilterWalkableLowHeightSpans: boolean,
+	PreserveAllIntermediates: boolean,
+	RasterizeTerrain: boolean,
+	TerrainMaxSearchRange: number,
 }
 
 export type DemoBuildInput = {
@@ -31,10 +34,10 @@ export type DemoBuildInput = {
 }
 
 export type DemoIntermediates = {
-	Heightfield: Navcast.Heightfield,
-	CompactHeightfield: Navcast.CompactHeightfield,
+	Heightfield: Navcast.Heightfield?,
+	CompactHeightfield: Navcast.CompactHeightfield?,
 	HeightfieldLayerSet: Navcast.HeightfieldLayerSet?,
-	ContourSet: Navcast.ContourSet,
+	ContourSet: Navcast.ContourSet?,
 	PolyMesh: Navcast.PolyMesh,
 	PolyMeshDetail: Navcast.PolyMeshDetail,
 }
@@ -42,7 +45,7 @@ export type DemoIntermediates = {
 export type SoloDemoResult = {
 	Type: 'solo',
 	Input: DemoBuildInput,
-	Intermediates: DemoIntermediates
+	Intermediates: DemoIntermediates?
 }
 
 export type TileDemoResult = {
