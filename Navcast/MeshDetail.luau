@@ -969,7 +969,7 @@ const function buildPolyDetail(
 	end
 
 	const numTris = #outTris // 4
-	if #outTris > MAX_TRIS then
+	if numTris > MAX_TRIS then
 		for i = numTris * 4, MAX_TRIS * 4 + 1, -1 do
 			outTris[i] = nil
 		end
