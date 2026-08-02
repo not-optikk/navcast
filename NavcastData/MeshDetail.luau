@@ -38,9 +38,9 @@ function DetailMesh.exportPolyMeshDetail(polyMeshDetail: Navcast.PolyMeshDetail)
 	for meshIndex = 0, numMeshes - 1 do
 		const base = meshIndex * 4
 		buffer.writeu16(buf, offset, meshes[base + 1] - 1)
-		buffer.writeu16(buf, offset + 4, meshes[base + 2])
-		buffer.writeu16(buf, offset + 6, meshes[base + 3] - 1)
-		buffer.writeu16(buf, offset + 10, meshes[base + 4])
+		buffer.writeu16(buf, offset + 2, meshes[base + 2])
+		buffer.writeu16(buf, offset + 4, meshes[base + 3] - 1)
+		buffer.writeu16(buf, offset + 6, meshes[base + 4])
 		offset += MESH_STRIDE
 	end
 
